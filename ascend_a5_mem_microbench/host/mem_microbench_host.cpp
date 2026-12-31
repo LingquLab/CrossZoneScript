@@ -90,8 +90,9 @@ struct BenchContext {
     void* d_dut_src = nullptr;   // 16 MiB (topk_idx / inbox blocks / topk_weights)
     void* d_dut_dst = nullptr;   // 16 MiB (x1_pool / CompactChannelSim)
     void* d_dut_aux = nullptr;   // 4 MiB  (sf1_pool / queue scalars / private poll slots)
-    void* d_int_a = nullptr;     // 256 MiB (Probe A & L2 flush)
-    void* d_int_b = nullptr;     // 128 MiB (Probe B / Probe D / Step 0b / Step 0c)
+    void* d_int_a = nullptr;     // 256 MiB (Probe A & HBM Read)
+    void* d_int_b = nullptr;     // 256 MiB (Probe B / Probe D / HBM Write)
+    void* d_flush = nullptr;     // 256 MiB (Dedicated L2 flush buffer, disjoint from d_int_a/d_int_b!)
     void* d_int_hot = nullptr;   // 32 MiB  (Probe C hot L2 & 32-AIC Pool G 24 MiB W_sh1)
     std::vector<WorkerOutSlot> last_aiv;
     std::vector<WorkerOutSlot> last_aic;
@@ -117,6 +118,7 @@ struct BenchContext {
         CHECK_ACL(aclrtMalloc(&d_dut_aux, 4ull * 1024ull * 1024ull, ACL_MEM_MALLOC_HUGE_FIRST));
         CHECK_ACL(aclrtMalloc(&d_int_a, kFlushBytes, ACL_MEM_MALLOC_HUGE_FIRST));
         CHECK_ACL(aclrtMalloc(&d_int_b, kIntBufBytes, ACL_MEM_MALLOC_HUGE_FIRST));
+        CHECK_ACL(aclrtMalloc(&d_flush, kFlushBytes, ACL_MEM_MALLOC_HUGE_FIRST));
         CHECK_ACL(aclrtMalloc(&d_int_hot, kHotL2Bytes, ACL_MEM_MALLOC_HUGE_FIRST));
 
         // Seed topk_idx (valid expert ids 0..383) into d_dut_src
@@ -170,7 +172,7 @@ struct BenchContext {
     }
 
     void flush_l2() {
-        struct { void* buf; uint64_t bytes; } fargs{d_int_a, kFlushBytes};
+        struct { void* buf; uint64_t bytes; } fargs{d_flush, kFlushBytes};
         CHECK_ACL(aclrtLaunchKernelWithHostArgs(fn_flush, kMaxAICores, stream, nullptr,
                                                 &fargs, sizeof(fargs), nullptr, 0));
         CHECK_ACL(aclrtSynchronizeStream(stream));
@@ -388,6 +390,7 @@ struct BenchContext {
         aclrtFree(d_dut_aux);
         aclrtFree(d_int_a);
         aclrtFree(d_int_b);
+        aclrtFree(d_flush);
         aclrtFree(d_int_hot);
         aclrtBinaryUnLoad(binary);
         aclrtDestroyStream(stream);
@@ -2466,6 +2469,399 @@ void run_step0audit(BenchContext& ctx) {
     }
 }
 
+void run_step0rev(BenchContext& ctx, int trials) {
+    // =========================================================================
+    // Module 1: MIX (block_idx, sub_id) uniqueness + clock sync + write data check
+    // =========================================================================
+    {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.sub_mode = 26u;
+        a.delay_us = 0u;
+        BenchSyncCtrl zero_ctrl{};
+        std::vector<WorkerOutSlot> h_aiv(kMaxAIVCores), h_aic(kMaxAICores);
+        CHECK_ACL(aclrtMemcpy(ctx.d_ctrl, sizeof(BenchSyncCtrl), &zero_ctrl, sizeof(BenchSyncCtrl), ACL_MEMCPY_HOST_TO_DEVICE));
+        CHECK_ACL(aclrtMemset(ctx.d_aiv_out, kMaxAIVCores * sizeof(WorkerOutSlot), 0, kMaxAIVCores * sizeof(WorkerOutSlot)));
+        CHECK_ACL(aclrtMemset(ctx.d_aic_out, kMaxAICores * sizeof(WorkerOutSlot), 0, kMaxAICores * sizeof(WorkerOutSlot)));
+        CHECK_ACL(aclrtMemcpy(ctx.d_args, sizeof(BenchArgs), &a, sizeof(BenchArgs), ACL_MEMCPY_HOST_TO_DEVICE));
+        struct { void* p; } kargs{ctx.d_args};
+        CHECK_ACL(aclrtLaunchKernelWithHostArgs(ctx.fn_bench, kMaxAICores, ctx.stream, nullptr, &kargs, sizeof(kargs), nullptr, 0));
+        CHECK_ACL(aclrtSynchronizeStream(ctx.stream));
+        CHECK_ACL(aclrtMemcpy(h_aiv.data(), kMaxAIVCores * sizeof(WorkerOutSlot), ctx.d_aiv_out, kMaxAIVCores * sizeof(WorkerOutSlot), ACL_MEMCPY_DEVICE_TO_HOST));
+        CHECK_ACL(aclrtMemcpy(h_aic.data(), kMaxAICores * sizeof(WorkerOutSlot), ctx.d_aic_out, kMaxAICores * sizeof(WorkerOutSlot), ACL_MEMCPY_DEVICE_TO_HOST));
+
+        int aic_seen[32] = {}, aiv_seen[32][2] = {};
+        int aic_cnt = 0, aiv_cnt = 0;
+        uint64_t tmin = ~0ull, tmax = 0ull;
+        for (const auto& s : h_aic) {
+            if (s.role == 3u) {
+                ++aic_cnt;
+                if (s.aux_cycles_a < 32u) aic_seen[s.aux_cycles_a]++;
+                if (s.t_start < tmin) tmin = s.t_start;
+                if (s.t_start > tmax) tmax = s.t_start;
+            }
+        }
+        for (const auto& s : h_aiv) {
+            if (s.role == 1u) {
+                ++aiv_cnt;
+                if (s.aux_cycles_a < 32u && s.aux_cycles_b < 2u) aiv_seen[s.aux_cycles_a][s.aux_cycles_b]++;
+                if (s.t_start < tmin) tmin = s.t_start;
+                if (s.t_start > tmax) tmax = s.t_start;
+            }
+        }
+        int aic_uniq = 0, aiv_uniq = 0;
+        for (int b = 0; b < 32; ++b) {
+            if (aic_seen[b] == 1) ++aic_uniq;
+            if (aiv_seen[b][0] == 1) ++aiv_uniq;
+            if (aiv_seen[b][1] == 1) ++aiv_uniq;
+        }
+        std::printf("#SANITY_MIX,aic_cnt=%d,aic_uniq=%d,aiv_cnt=%d,aiv_uniq=%d,sync_spread_ns=%llu,status=%s\n",
+                    aic_cnt, aic_uniq, aiv_cnt, aiv_uniq,
+                    static_cast<unsigned long long>(tmax - tmin),
+                    (aic_cnt == 32 && aic_uniq == 32 && aiv_cnt == 64 && aiv_uniq == 64) ? "PASS" : "FAIL");
+        std::fflush(stdout);
+    }
+
+    // =========================================================================
+    // Module 2: Zero-cheat HBM Read/Write/Bidir Full Saturation + 2:1 Proof
+    //   Exact per-trial accounting: picks median trial by tot_bw so r_bw + w_bw == tot_bw EXACTLY!
+    // =========================================================================
+    {
+        std::printf("#REV_HBM_HDR,group,case_name,cores,ck_kb,st,tot_bw_gbps,r_bw_gbps,w_bw_gbps,r_share_pct,w_us,r_bytes,w_bytes,assert_ok\n");
+        struct HbmCfg {
+            const char* group;
+            const char* name;
+            uint32_t layout;   // 0=balanced fixed-role, 1=96c 2+1, 2=per-core MTE2+MTE3
+            uint32_t ck_code;  // 0=32K, 1=48K, 2=64K, 3=128K(AIC only)
+            uint32_t n_st;     // 2, 3, 4
+            uint32_t r_rat;    // layout==2
+            uint32_t w_rat;    // layout==2
+            uint32_t ld_sel;   // 0=DROP, 1=KEEP
+            uint32_t smode;    // layout==1
+            uint32_t aic_r;
+            uint32_t aic_w;
+            uint32_t aiv_r;
+            uint32_t aiv_w;
+        };
+        const HbmCfg cfgs[] = {
+            // A) Pure Read & Pure Write legitimate saturation sweep (pipeline depth, chunk size, engine, KEEP vs DROP)
+            {"RevHBM_SatR", "aiv32_R_2x64K_drop",    0u, 2u, 2u, 1u, 1u, 0u, 0u,  0u,  0u, 32u,  0u},
+            {"RevHBM_SatR", "aiv32_R_3x64K_drop",    0u, 2u, 3u, 1u, 1u, 0u, 0u,  0u,  0u, 32u,  0u},
+            {"RevHBM_SatR", "aiv32_R_3x64K_keep",    0u, 2u, 3u, 1u, 1u, 1u, 0u,  0u,  0u, 32u,  0u},
+            {"RevHBM_SatR", "aiv32_R_4x48K_drop",    0u, 1u, 4u, 1u, 1u, 0u, 0u,  0u,  0u, 32u,  0u},
+            {"RevHBM_SatR", "aiv64_R_3x64K_drop",    0u, 2u, 3u, 1u, 1u, 0u, 0u,  0u,  0u, 64u,  0u},
+            {"RevHBM_SatR", "aic32_1D_R_2x64K",      0u, 2u, 2u, 1u, 1u, 0u, 0u, 32u,  0u,  0u,  0u},
+            {"RevHBM_SatR", "aic32_1D_R_4x64K",      0u, 2u, 4u, 1u, 1u, 0u, 0u, 32u,  0u,  0u,  0u},
+            {"RevHBM_SatR", "aic32_1D_R_4x128K",     0u, 3u, 4u, 1u, 1u, 0u, 0u, 32u,  0u,  0u,  0u},
+            {"RevHBM_SatR", "mix64_aic32_aiv32_R",   0u, 2u, 3u, 1u, 1u, 0u, 0u, 32u,  0u, 32u,  0u},
+            {"RevHBM_SatR", "mix96_all_R_3x64K",     1u, 2u, 3u, 1u, 1u, 0u, 4u, 32u,  0u, 64u,  0u},
+
+            {"RevHBM_SatW", "aiv32_W_2x64K",         0u, 2u, 2u, 1u, 1u, 0u, 0u,  0u,  0u,  0u, 32u},
+            {"RevHBM_SatW", "aiv32_W_4x64K",         0u, 2u, 4u, 1u, 1u, 0u, 0u,  0u,  0u,  0u, 32u},
+            {"RevHBM_SatW", "aiv64_W_4x64K",         0u, 2u, 4u, 1u, 1u, 0u, 0u,  0u,  0u,  0u, 64u},
+            {"RevHBM_SatW", "aic32_W_2x64K",         0u, 2u, 2u, 1u, 1u, 0u, 0u,  0u, 32u,  0u,  0u},
+            {"RevHBM_SatW", "aic32_W_4x64K",         0u, 2u, 4u, 1u, 1u, 0u, 0u,  0u, 32u,  0u,  0u},
+            {"RevHBM_SatW", "mix96_all_W_4x64K",     1u, 2u, 4u, 1u, 1u, 0u, 5u,  0u, 32u,  0u, 64u},
+
+            // B) Full Die-Balanced Fixed-Role R:W Ratio Matrix at max legitimate depth (3x64K R / 4x64K W)
+            {"RevHBM_AIV32", "aiv32_24R_8W_3to1",    0u, 2u, 3u, 1u, 1u, 0u, 0u,  0u,  0u, 24u,  8u},
+            {"RevHBM_AIV32", "aiv32_21R_11W_2to1",   0u, 2u, 3u, 1u, 1u, 0u, 0u,  0u,  0u, 21u, 11u},
+            {"RevHBM_AIV32", "aiv32_16R_16W_1to1",   0u, 2u, 3u, 1u, 1u, 0u, 0u,  0u,  0u, 16u, 16u},
+            {"RevHBM_AIV32", "aiv32_11R_21W_1to2",   0u, 2u, 3u, 1u, 1u, 0u, 0u,  0u,  0u, 11u, 21u},
+            {"RevHBM_AIV32", "aiv32_8R_24W_1to3",    0u, 2u, 3u, 1u, 1u, 0u, 0u,  0u,  0u,  8u, 24u},
+
+            // C) 48 / 64 AIV Full-Core R:W Ratio Sweep (3x64K)
+            {"RevHBM_AIV64", "aiv64_48R_16W_3to1",   0u, 2u, 3u, 1u, 1u, 0u, 0u,  0u,  0u, 48u, 16u},
+            {"RevHBM_AIV64", "aiv48_32R_16W_2to1",   0u, 2u, 3u, 1u, 1u, 0u, 0u,  0u,  0u, 32u, 16u},
+            {"RevHBM_AIV64", "aiv64_32R_32W_1to1",   0u, 2u, 3u, 1u, 1u, 0u, 0u,  0u,  0u, 32u, 32u},
+            {"RevHBM_AIV64", "aiv48_16R_32W_1to2",   0u, 2u, 3u, 1u, 1u, 0u, 0u,  0u,  0u, 16u, 32u},
+            {"RevHBM_AIV64", "aiv64_16R_48W_1to3",   0u, 2u, 3u, 1u, 1u, 0u, 0u,  0u,  0u, 16u, 48u},
+
+            // D) 64c / 96c Heterogeneous AIC(1D)+AIV 2:1 vs 1:1 vs 1:2 (3x64K)
+            {"RevHBM_Mix",   "mix64_aic32R_aiv32W",  0u, 2u, 3u, 1u, 1u, 0u, 0u, 32u,  0u,  0u, 32u},
+            {"RevHBM_Mix",   "mix64_aiv32R_aic32W",  0u, 2u, 3u, 1u, 1u, 0u, 0u,  0u, 32u, 32u,  0u},
+            {"RevHBM_Mix",   "mix96_2R1W_aicAivR",   1u, 2u, 3u, 1u, 1u, 0u, 0u, 32u,  0u, 32u, 32u},
+            {"RevHBM_Mix",   "mix96_2R1W_2aivR_aicW",1u, 2u, 3u, 1u, 1u, 0u, 2u,  0u, 32u, 64u,  0u},
+            {"RevHBM_Mix",   "mix96_1R2W_aicR_2aivW",1u, 2u, 3u, 1u, 1u, 0u, 1u, 32u,  0u,  0u, 64u},
+            {"RevHBM_Mix",   "mix96_1R2W_aivR_aivAicW",1u,2u,3u, 1u, 1u, 0u, 3u,  0u, 32u, 32u, 32u},
+
+            // E) Per-Core Concurrent MTE2+MTE3 (EVERY core does R+W simultaneously at controlled burst ratio!)
+            {"RevHBM_PerCore", "pc32_3R1W_3x48K",    2u, 1u, 3u, 3u, 1u, 0u, 0u,  0u,  0u, 32u,  0u},
+            {"RevHBM_PerCore", "pc32_2R1W_3x48K",    2u, 1u, 3u, 2u, 1u, 0u, 0u,  0u,  0u, 32u,  0u},
+            {"RevHBM_PerCore", "pc32_1R1W_3x48K",    2u, 1u, 3u, 1u, 1u, 0u, 0u,  0u,  0u, 32u,  0u},
+            {"RevHBM_PerCore", "pc32_1R2W_3x48K",    2u, 1u, 3u, 1u, 2u, 0u, 0u,  0u,  0u, 32u,  0u},
+            {"RevHBM_PerCore", "pc32_2R1W_2x64K",    2u, 2u, 2u, 2u, 1u, 0u, 0u,  0u,  0u, 32u,  0u},
+            {"RevHBM_PerCore", "pc32_1R1W_2x64K",    2u, 2u, 2u, 1u, 1u, 0u, 0u,  0u,  0u, 32u,  0u},
+            {"RevHBM_PerCore", "pc64_2R1W_2x64K",    2u, 2u, 2u, 2u, 1u, 0u, 0u,  0u,  0u, 64u,  0u},
+            {"RevHBM_PerCore", "pc64_1R1W_2x64K",    2u, 2u, 2u, 1u, 1u, 0u, 0u,  0u,  0u, 64u,  0u},
+        };
+
+        std::vector<WorkerOutSlot> h_aiv(kMaxAIVCores), h_aic(kMaxAICores);
+        BenchSyncCtrl zero_ctrl{};
+        bool did_data_check = false;
+
+        for (const auto& c : cfgs) {
+            const uint32_t exp_cores = (c.layout == 2u) ? c.aiv_r : (c.aic_r + c.aic_w + c.aiv_r + c.aiv_w);
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+            a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+            a.sub_mode = 26u;
+            a.delay_us = 1u | ((c.layout & 0xFu) << 4u) | ((c.ck_code & 0xFu) << 8u) |
+                         ((c.n_st & 0xFu) << 12u) | ((c.r_rat & 0xFu) << 16u) |
+                         ((c.w_rat & 0xFu) << 20u) | ((c.ld_sel & 0xFu) << 24u);
+            a.store_mode = c.smode;
+            a.dut_cores = c.aic_r;
+            a.dut_aux_cores = c.aic_w;
+            a.int_cores = c.aiv_r;
+            a.iters = c.aiv_w;
+
+            // Zero a sample of d_int_b before first pure AIV write to verify real 0x3c writeback
+            const bool do_check_now = (!did_data_check && std::strcmp(c.name, "aiv32_W_2x64K") == 0);
+            if (do_check_now) {
+                CHECK_ACL(aclrtMemset(ctx.d_int_b, 65536u, 0, 65536u));
+            }
+
+            struct Rec { double tot_bw, r_bw, w_bw, w_us; uint64_t rb, wb; bool ok; };
+            std::vector<Rec> recs;
+            for (int r = 0; r < 1 + trials; ++r) {
+                ctx.flush_l2();
+                CHECK_ACL(aclrtMemcpy(ctx.d_ctrl, sizeof(BenchSyncCtrl), &zero_ctrl, sizeof(BenchSyncCtrl), ACL_MEMCPY_HOST_TO_DEVICE));
+                CHECK_ACL(aclrtMemset(ctx.d_aiv_out, kMaxAIVCores * sizeof(WorkerOutSlot), 0, kMaxAIVCores * sizeof(WorkerOutSlot)));
+                CHECK_ACL(aclrtMemset(ctx.d_aic_out, kMaxAICores * sizeof(WorkerOutSlot), 0, kMaxAICores * sizeof(WorkerOutSlot)));
+                CHECK_ACL(aclrtMemcpy(ctx.d_args, sizeof(BenchArgs), &a, sizeof(BenchArgs), ACL_MEMCPY_HOST_TO_DEVICE));
+                struct { void* p; } kargs{ctx.d_args};
+                CHECK_ACL(aclrtLaunchKernelWithHostArgs(ctx.fn_bench, kMaxAICores, ctx.stream, nullptr, &kargs, sizeof(kargs), nullptr, 0));
+                CHECK_ACL(aclrtSynchronizeStream(ctx.stream));
+                if (r == 0) continue;
+
+                CHECK_ACL(aclrtMemcpy(h_aiv.data(), kMaxAIVCores * sizeof(WorkerOutSlot), ctx.d_aiv_out, kMaxAIVCores * sizeof(WorkerOutSlot), ACL_MEMCPY_DEVICE_TO_HOST));
+                CHECK_ACL(aclrtMemcpy(h_aic.data(), kMaxAICores * sizeof(WorkerOutSlot), ctx.d_aic_out, kMaxAICores * sizeof(WorkerOutSlot), ACL_MEMCPY_DEVICE_TO_HOST));
+
+                uint64_t min_s = ~0ull, max_e = 0ull, tot_b = 0ull, rb = 0ull, wb = 0ull;
+                uint32_t act = 0u;
+                auto acc = [&](const WorkerOutSlot& s, bool is_aic) {
+                    if (is_aic && s.role != 3u) return;
+                    if (!is_aic && s.role != 1u && s.role != 7u) return;
+                    ++act;
+                    if (s.t_start > 0ull && s.t_start < min_s) min_s = s.t_start;
+                    if (s.t_end > max_e) max_e = s.t_end;
+                    tot_b += s.bytes_moved;
+                    if (s.role == 7u) {
+                        rb += s.aux_cycles_a;
+                        wb += s.aux_cycles_b;
+                    } else {
+                        if (s.aux_cycles_a == 0ull) rb += s.bytes_moved;
+                        else wb += s.bytes_moved;
+                    }
+                };
+                for (const auto& s : h_aiv) acc(s, false);
+                for (const auto& s : h_aic) acc(s, true);
+                const double w_us = (max_e > min_s) ? static_cast<double>(max_e - min_s) / kCyclesPerUs : 0.0;
+                const double tbw = (w_us > 0.0) ? (static_cast<double>(tot_b) / (w_us * 1e3)) : 0.0;
+                const double rbw = (w_us > 0.0) ? (static_cast<double>(rb) / (w_us * 1e3)) : 0.0;
+                const double wbw = (w_us > 0.0) ? (static_cast<double>(wb) / (w_us * 1e3)) : 0.0;
+                const bool ok = (act == exp_cores) && (rb + wb == tot_b) &&
+                                (std::fabs((rbw + wbw) - tbw) < 1e-6);
+                recs.push_back({tbw, rbw, wbw, w_us, rb, wb, ok});
+            }
+            if (do_check_now) {
+                did_data_check = true;
+                std::vector<uint8_t> h_chk(4096u, 0u);
+                CHECK_ACL(aclrtMemcpy(h_chk.data(), 4096u, ctx.d_int_b, 4096u, ACL_MEMCPY_DEVICE_TO_HOST));
+                int match = 0;
+                for (uint8_t v : h_chk) if (v == 0x3cu) ++match;
+                std::printf("#DATA_CHECK,aiv32_W_2x64K,matched=%d/4096,status=%s\n", match, (match == 4096) ? "PASS" : "FAIL");
+            }
+            std::sort(recs.begin(), recs.end(), [](const Rec& x, const Rec& y) { return x.tot_bw < y.tot_bw; });
+            const Rec& m = recs[recs.size() / 2];
+            bool all_ok = true;
+            for (const auto& rr : recs) if (!rr.ok) all_ok = false;
+            const double r_pct = (m.rb + m.wb > 0ull) ? (100.0 * static_cast<double>(m.rb) / static_cast<double>(m.rb + m.wb)) : 0.0;
+            const uint32_t ck_kb = (c.ck_code == 0u) ? 32u : ((c.ck_code == 1u) ? 48u : ((c.ck_code == 2u) ? 64u : 128u));
+            std::printf("#REV_HBM,%s,%s,%u,%u,%u,%.1f,%.1f,%.1f,%.1f,%.2f,%llu,%llu,%s\n",
+                        c.group, c.name, exp_cores, ck_kb, c.n_st,
+                        m.tot_bw, m.r_bw, m.w_bw, r_pct, m.w_us,
+                        static_cast<unsigned long long>(m.rb), static_cast<unsigned long long>(m.wb),
+                        all_ok ? "OK" : "FAIL");
+            std::fflush(stdout);
+        }
+    }
+
+    // =========================================================================
+    // Module 3: Clean 0% / 50% / 100% Pure Cross-Die Sweep (fixed 32-core producer, 64 KiB)
+    // =========================================================================
+    {
+        std::printf("#REV_XDIE_HDR,case_name,mib,prod,cross_pct,cons_hint,p1_us,p2_p50_us,p2_skew_us,p2_bw_gbps\n");
+        const uint32_t mibs[] = {32u, 64u, 80u, 96u, 128u};
+        struct XCfg { uint32_t dirty; uint32_t cmode; uint32_t cm_hint; const char* tag; };
+        const XCfg xcfgs[] = {
+            {0u, 0u, 0u, "Clean_0pct_LV"},
+            {0u, 1u, 0u, "Clean_50pct_LV"},
+            {0u, 2u, 0u, "Clean_100pct_LV"},
+            {0u, 2u, 1u, "Clean_100pct_KEEP"},
+            {1u, 0u, 0u, "Dirty_0pct_LV"},
+            {1u, 1u, 0u, "Dirty_50pct_LV"},
+            {1u, 2u, 0u, "Dirty_100pct_LV"},
+            {1u, 2u, 1u, "Dirty_100pct_KEEP"},
+        };
+        for (uint32_t mib : mibs) {
+            for (const auto& xc : xcfgs) {
+                BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+                a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+                a.sub_mode = 26u;
+                a.dut_cores = 32u;
+                a.delay_us = 2u | ((xc.dirty & 0xFu) << 4u) | ((xc.cmode & 0xFu) << 8u) | ((xc.cm_hint & 0xFu) << 12u);
+                a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+                a.cold_l2 = 1u;
+                const auto ts = ctx.run_trials(a, 1, trials, false);
+                const uint32_t cpct = (xc.cmode == 0u) ? 0u : ((xc.cmode == 1u) ? 50u : 100u);
+                std::printf("#REV_XDIE,%s_%uM,%u,%s,%u,%s,%.2f,%.2f,%.2f,%.1f\n",
+                            xc.tag, mib, mib, xc.dirty ? "Dirty" : "Clean", cpct,
+                            xc.cm_hint ? "KEEP" : "LV", ts.aux_a_p50, ts.dut_p50_us, ts.core_skew_us, ts.dut_bw_gbps);
+                std::fflush(stdout);
+            }
+        }
+    }
+
+    // =========================================================================
+    // Module 4: Clean CMO Controls (NoCMO+KEEP, Full Reader+Writer Wall Clock, True Dual-Stream Async E2E)
+    // =========================================================================
+    {
+        std::printf("#REV_CMO_HDR,case_name,do_cmo,op,hint,passes,reader_us,full_wall_us,reader_bw_gbps\n");
+        auto run_cmo = [&](const char* name, bool do_cmo, uint32_t op, uint32_t raw_ld, uint32_t passes) {
+            const uint64_t sz = 96ull * 1024ull * 1024ull;
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+            a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+            a.sub_mode = 23u;
+            a.dut_cores = (op == 1u) ? 16u : 32u;
+            a.delay_us = (op & 0xFu) | (2u << 4u) | ((raw_ld & 0xFu) << 8u) | ((passes & 0xFu) << 12u);
+            a.sweep_bytes = sz;
+            std::vector<WorkerOutSlot> h_aiv(kMaxAIVCores);
+            BenchSyncCtrl zero_ctrl{};
+            std::vector<double> r_us_v, full_us_v, r_bw_v;
+            for (int r = 0; r < 1 + trials; ++r) {
+                ctx.flush_l2();
+                if (do_cmo) {
+                    CHECK_ACL(aclrtCmoAsync(ctx.d_int_b, static_cast<size_t>(sz), ACL_RT_CMO_TYPE_PREFETCH, ctx.stream));
+                    CHECK_ACL(aclrtSynchronizeStream(ctx.stream));
+                }
+                CHECK_ACL(aclrtMemcpy(ctx.d_ctrl, sizeof(BenchSyncCtrl), &zero_ctrl, sizeof(BenchSyncCtrl), ACL_MEMCPY_HOST_TO_DEVICE));
+                CHECK_ACL(aclrtMemset(ctx.d_aiv_out, kMaxAIVCores * sizeof(WorkerOutSlot), 0, kMaxAIVCores * sizeof(WorkerOutSlot)));
+                CHECK_ACL(aclrtMemcpy(ctx.d_args, sizeof(BenchArgs), &a, sizeof(BenchArgs), ACL_MEMCPY_HOST_TO_DEVICE));
+                struct { void* p; } kargs{ctx.d_args};
+                CHECK_ACL(aclrtLaunchKernelWithHostArgs(ctx.fn_bench, kMaxAICores, ctx.stream, nullptr, &kargs, sizeof(kargs), nullptr, 0));
+                CHECK_ACL(aclrtSynchronizeStream(ctx.stream));
+                if (r == 0) continue;
+                CHECK_ACL(aclrtMemcpy(h_aiv.data(), kMaxAIVCores * sizeof(WorkerOutSlot), ctx.d_aiv_out, kMaxAIVCores * sizeof(WorkerOutSlot), ACL_MEMCPY_DEVICE_TO_HOST));
+                uint64_t r_min = ~0ull, r_max = 0ull, f_min = ~0ull, f_max = 0ull, r_b = 0ull;
+                for (const auto& s : h_aiv) {
+                    if (s.role != 1u && s.role != 2u) continue;
+                    if (s.t_start > 0ull && s.t_start < f_min) f_min = s.t_start;
+                    if (s.t_end > f_max) f_max = s.t_end;
+                    if (s.role == 1u) {
+                        if (s.t_start > 0ull && s.t_start < r_min) r_min = s.t_start;
+                        if (s.t_end > r_max) r_max = s.t_end;
+                        r_b += s.bytes_moved;
+                    }
+                }
+                const double ru = (r_max > r_min) ? static_cast<double>(r_max - r_min) / kCyclesPerUs : 0.0;
+                const double fu = (f_max > f_min) ? static_cast<double>(f_max - f_min) / kCyclesPerUs : 0.0;
+                r_us_v.push_back(ru);
+                full_us_v.push_back(fu);
+                r_bw_v.push_back((ru > 0.0) ? (static_cast<double>(r_b) / (ru * 1e3)) : 0.0);
+            }
+            const char* hname = (raw_ld == 1u) ? "LV" : ((raw_ld == 4u) ? "KEEP" : "DROP");
+            std::printf("#REV_CMO,%s,%d,%s,%s,%u,%.2f,%.2f,%.1f\n",
+                        name, do_cmo ? 1 : 0, (op == 1u) ? "Conc16R16W" : "Pure32R", hname, passes,
+                        percentile(r_us_v, 0.50), percentile(full_us_v, 0.50), percentile(r_bw_v, 0.50));
+            std::fflush(stdout);
+        };
+        for (uint32_t passes : {1u, 2u}) {
+            const std::string p = std::to_string(passes) + "p";
+            run_cmo(("pure96M_NoCMO_LV_" + p).c_str(),    false, 0u, 1u, passes);
+            run_cmo(("pure96M_NoCMO_KEEP_" + p).c_str(),  false, 0u, 4u, passes);
+            run_cmo(("pure96M_CMO_LV_" + p).c_str(),      true,  0u, 1u, passes);
+            run_cmo(("pure96M_CMO_KEEP_" + p).c_str(),    true,  0u, 4u, passes);
+            run_cmo(("pure96M_CMO_DROP_" + p).c_str(),    true,  0u, 6u, passes);
+            run_cmo(("conc96M_NoCMO_LV_" + p).c_str(),    false, 1u, 1u, passes);
+            run_cmo(("conc96M_NoCMO_KEEP_" + p).c_str(),  false, 1u, 4u, passes);
+            run_cmo(("conc96M_CMO_LV_" + p).c_str(),      true,  1u, 1u, passes);
+            run_cmo(("conc96M_CMO_KEEP_" + p).c_str(),    true,  1u, 4u, passes);
+            run_cmo(("conc96M_CMO_DROP_" + p).c_str(),    true,  1u, 6u, passes);
+        }
+
+        // True Dual-Stream End-to-End Async CMO Overlap Test (50 us preceding spin work + 96 MiB 32-AIV KEEP read)
+        using clk = std::chrono::steady_clock;
+        aclrtStream stream_cmo = nullptr;
+        aclrtEvent ev_cmo_done = nullptr;
+        CHECK_ACL(aclrtCreateStream(&stream_cmo));
+        CHECK_ACL(aclrtCreateEvent(&ev_cmo_done));
+
+        BenchArgs a_spin = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a_spin.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a_spin.sub_mode = 26u;
+        a_spin.delay_us = 4u;
+        a_spin.iters = 55u;  // 55 us preceding compute/wait phase (> 44 us CMO 96M prefetch!)
+
+        BenchArgs a_read = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a_read.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a_read.sub_mode = 23u;
+        a_read.dut_cores = 32u;
+        a_read.delay_us = 0u | (2u << 4u) | (4u << 8u) | (1u << 12u);  // Pure 32R KEEP 1-pass
+        a_read.sweep_bytes = 96ull * 1024ull * 1024ull;
+
+        void *d_args_spin = nullptr, *d_args_read = nullptr, *d_ctrl_spin = nullptr;
+        CHECK_ACL(aclrtMalloc(&d_args_spin, sizeof(BenchArgs), ACL_MEM_MALLOC_HUGE_FIRST));
+        CHECK_ACL(aclrtMalloc(&d_args_read, sizeof(BenchArgs), ACL_MEM_MALLOC_HUGE_FIRST));
+        CHECK_ACL(aclrtMalloc(&d_ctrl_spin, sizeof(BenchSyncCtrl), ACL_MEM_MALLOC_HUGE_FIRST));
+        a_spin.sync_ctrl_gm = reinterpret_cast<uintptr_t>(d_ctrl_spin);
+        CHECK_ACL(aclrtMemcpy(d_args_spin, sizeof(BenchArgs), &a_spin, sizeof(BenchArgs), ACL_MEMCPY_HOST_TO_DEVICE));
+        CHECK_ACL(aclrtMemcpy(d_args_read, sizeof(BenchArgs), &a_read, sizeof(BenchArgs), ACL_MEMCPY_HOST_TO_DEVICE));
+        BenchSyncCtrl zero_ctrl{};
+        struct { void* p; } k_spin{d_args_spin}, k_read{d_args_read};
+
+        std::printf("#REV_CMO_E2E_HDR,mode,e2e_p50_us,e2e_p95_us\n");
+        for (int mode = 0; mode < 3; ++mode) {
+            std::vector<double> e2e_v;
+            for (int r = 0; r < 1 + trials; ++r) {
+                ctx.flush_l2();
+                CHECK_ACL(aclrtMemcpy(d_ctrl_spin, sizeof(BenchSyncCtrl), &zero_ctrl, sizeof(BenchSyncCtrl), ACL_MEMCPY_HOST_TO_DEVICE));
+                CHECK_ACL(aclrtMemcpy(ctx.d_ctrl, sizeof(BenchSyncCtrl), &zero_ctrl, sizeof(BenchSyncCtrl), ACL_MEMCPY_HOST_TO_DEVICE));
+                CHECK_ACL(aclrtSynchronizeStream(ctx.stream));
+                CHECK_ACL(aclrtSynchronizeStream(stream_cmo));
+                auto t0 = clk::now();
+                if (mode == 0) {
+                    // NoCMO: [55us spin] -> [96M KEEP read]
+                    CHECK_ACL(aclrtLaunchKernelWithHostArgs(ctx.fn_bench, kMaxAICores, ctx.stream, nullptr, &k_spin, sizeof(k_spin), nullptr, 0));
+                    CHECK_ACL(aclrtLaunchKernelWithHostArgs(ctx.fn_bench, kMaxAICores, ctx.stream, nullptr, &k_read, sizeof(k_read), nullptr, 0));
+                } else if (mode == 1) {
+                    // Serial CMO: [55us spin] -> [CMO 96M] -> [96M KEEP read]
+                    CHECK_ACL(aclrtLaunchKernelWithHostArgs(ctx.fn_bench, kMaxAICores, ctx.stream, nullptr, &k_spin, sizeof(k_spin), nullptr, 0));
+                    CHECK_ACL(aclrtCmoAsync(ctx.d_int_b, 96ull * 1024ull * 1024ull, ACL_RT_CMO_TYPE_PREFETCH, ctx.stream));
+                    CHECK_ACL(aclrtLaunchKernelWithHostArgs(ctx.fn_bench, kMaxAICores, ctx.stream, nullptr, &k_read, sizeof(k_read), nullptr, 0));
+                } else {
+                    // Overlapped CMO: [55us spin on stream] || [CMO 96M on stream_cmo] -> event wait -> [96M KEEP read]
+                    CHECK_ACL(aclrtLaunchKernelWithHostArgs(ctx.fn_bench, kMaxAICores, ctx.stream, nullptr, &k_spin, sizeof(k_spin), nullptr, 0));
+                    CHECK_ACL(aclrtCmoAsync(ctx.d_int_b, 96ull * 1024ull * 1024ull, ACL_RT_CMO_TYPE_PREFETCH, stream_cmo));
+                    CHECK_ACL(aclrtRecordEvent(ev_cmo_done, stream_cmo));
+                    CHECK_ACL(aclrtStreamWaitEvent(ctx.stream, ev_cmo_done));
+                    CHECK_ACL(aclrtLaunchKernelWithHostArgs(ctx.fn_bench, kMaxAICores, ctx.stream, nullptr, &k_read, sizeof(k_read), nullptr, 0));
+                }
+                CHECK_ACL(aclrtSynchronizeStream(ctx.stream));
+                auto t1 = clk::now();
+                if (r >= 1) e2e_v.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+            }
+            const char* mname = (mode == 0) ? "E2E_NoCMO_KEEP" : ((mode == 1) ? "E2E_Serial_CMO_KEEP" : "E2E_Overlap_CMO_KEEP");
+            std::printf("#REV_CMO_E2E,%s,%.2f,%.2f\n", mname, percentile(e2e_v, 0.50), percentile(e2e_v, 0.95));
+            std::fflush(stdout);
+        }
+        aclrtFree(d_args_spin);
+        aclrtFree(d_args_read);
+        aclrtFree(d_ctrl_spin);
+        aclrtDestroyEvent(ev_cmo_done);
+        aclrtDestroyStream(stream_cmo);
+    }
+}
+
 void run_step1(BenchContext& ctx, int trials) {
     const uint32_t n_list[] = {1u, 2u, 4u, 8u, 12u, 16u, 22u, 32u};
     const uint32_t same_list[] = {1u, 0u};
@@ -3168,6 +3564,7 @@ int main(int argc, char** argv) {
     if (step == "0w1")                 run_step0w1(ctx, trials);
     if (step == "0pmu")                run_step0pmu(ctx);
     if (step == "0audit")              run_step0audit(ctx);
+    if (step == "0rev")                run_step0rev(ctx, trials);
     if (step == "all" || step == "1")  run_step1(ctx, trials);
     if (step == "all" || step == "2")  run_step2(ctx, trials);
     if (step == "all" || step == "3")  run_step3(ctx, trials);
