@@ -85,7 +85,8 @@ def is_dev0_idle(ip):
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     else:
         p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    return p.stdout.strip() == "1"
+    lines = [ln.strip() for ln in p.stdout.splitlines() if ln.strip()]
+    return bool(lines) and lines[-1] == "1"
 
 idle_ok = False
 for attempt in range(10):
@@ -366,8 +367,6 @@ print("CEILING_SUMMARY=" + json.dumps(summary, ensure_ascii=False))
         f"export ASCEND_HOME_PATH=/usr/local/Ascend/cann-9.2.2; "
         f"export TILEXR_SOC_NAME=Ascend950; "
         f"cd {NFS_REPO}; source scripts/common_env.sh; "
-        f"cmake --build {TMP_ROOT}/build_bench -j32 > {TMP_ROOT}/rebuild_ceil.log 2>&1; "
-        f"cmake --install {TMP_ROOT}/build_bench >> {TMP_ROOT}/rebuild_ceil.log 2>&1; "
         f"python3 -u {TMP_ROOT}/run_ceiling_probe.py'"
     ]
     rc, so, se = run(exec_cmd, timeout=450)
