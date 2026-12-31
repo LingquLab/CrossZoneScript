@@ -465,11 +465,11 @@ def _analyze_bucketed_seg(seg_dir: Path, cli_ip: str, py_bin: str, world_size: i
     tgt_out = None
     if run_targeted:
         rc_t, out_t, err_t = _run_cli(cli_ip, py_bin, ["analyze-hccl", str(seg_dir), "--ranks", "0", "1", "2", "3", "4", "5", "6", "7", "--minimum-ns", "1000000", "--marker-noise-ns", "10000"], timeout=120)
-        if out_t.strip().startswith("{"):
+        try:
             to = json.loads(out_t)
             tgt_out = {"rc": rc_t, "status": to.get("status"), "selected_ranks": to.get("selected_ranks"), "missing_clock_ranks": to.get("missing_clock_ranks"), "reason": to.get("reason")}
-        else:
-            tgt_out = {"rc": rc_t, "err": err_t[-160:]}
+        except Exception as exc:
+            tgt_out = {"rc": rc_t, "parse_err": repr(exc)[:100], "out_head": out_t[:180], "err": err_t[-160:]}
 
     rc_an, out_an, _ = _run_cli(cli_ip, py_bin, ["analyze-hccl", "--minimum-ns", "1000000", "--marker-noise-ns", "10000", str(seg_dir)], timeout=240)
     m = re.search(r'"status"\s*:\s*"([^"]+)"', out_an)
@@ -560,24 +560,34 @@ def _run_compat_replay(my_ip, py_bin, compat_root: str):
     rc_h, out_h, err_h = _run_cli(my_ip, py_bin, ["analyze-hccl", str(sd1), "--ranks", "0", "1", "2", "3", "4", "5", "6", "7", "--minimum-ns", "1000000", "--marker-noise-ns", "10000"], timeout=120)
     res = {"ok": (rc_s == 0 and rc_l == 0 and rc_h == 0), "summ_rc": rc_s, "link_rc": rc_l, "hccl_rc": rc_h}
     if rc_s == 0:
-        sj = json.loads(out_s)
-        res["summ_n_node_summaries"] = (sj.get("segment") or {}).get("n_node_summaries")
-        res["summ_layout"] = (sj.get("segment") or {}).get("layout")
-        res["summ_link_healthy"] = (sj.get("link_check") or {}).get("healthy")
-        res["summ_link_domains"] = len(((sj.get("link_check") or {}).get("domains") or []))
-        res["summ_elapsed_ms"] = round((sj.get("elapsed_ns") or 0) / 1e6, 2)
+        try:
+            sj = json.loads(out_s)
+            res["summ_n_node_summaries"] = (sj.get("segment") or {}).get("n_node_summaries")
+            res["summ_layout"] = (sj.get("segment") or {}).get("layout")
+            res["summ_link_healthy"] = (sj.get("link_check") or {}).get("healthy")
+            res["summ_link_domains"] = len(((sj.get("link_check") or {}).get("domains") or []))
+            res["summ_elapsed_ms"] = round((sj.get("elapsed_ns") or 0) / 1e6, 2)
+        except Exception as exc:
+            res["summ_parse_err"] = repr(exc)[:100]
     else:
         res["summ_err"] = err_s[-120:]
     if rc_l == 0:
-        lj = json.loads(out_l)
-        res["link_healthy"] = lj.get("healthy")
-    if out_h.strip().startswith("{"):
+        try:
+            lj = json.loads(out_l)
+            res["link_healthy"] = lj.get("healthy")
+        except Exception as exc:
+            res["link_parse_err"] = repr(exc)[:100]
+    try:
         hj = json.loads(out_h)
         res["hccl_status"] = hj.get("status")
         res["hccl_selected_ranks"] = hj.get("selected_ranks")
         res["hccl_missing_clock_ranks"] = hj.get("missing_clock_ranks")
         res["hccl_reason"] = hj.get("reason")
         res["hccl_keys"] = sorted(hj.keys())[:12]
+    except Exception as exc:
+        res["hccl_parse_err"] = repr(exc)[:100]
+        res["hccl_out_head"] = out_h[:200]
+        res["hccl_err"] = err_h[-160:]
     return res
 
 
