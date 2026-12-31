@@ -41,8 +41,15 @@ KERNEL_FLAGS=(
     -I"$SDK/aarch64-linux/asc/include/adv_api"
 )
 
+HAS_CMO=0
+if grep -q "aclrtCmoAsync" "$SDK/include/acl/acl_rt.h" 2>/dev/null || \
+   grep -q "aclrtCmoAsync" "$SDK/aarch64-linux/include/acl/acl_rt.h" 2>/dev/null; then
+    HAS_CMO=1
+fi
+
 HOST_FLAGS=(
     -std=c++20 -O2 -Wall -Wextra -Werror
+    -DHAS_ACLRT_CMO="$HAS_CMO"
     -I"$SCRIPT_DIR/include"
     -I"$SDK/include"
 )

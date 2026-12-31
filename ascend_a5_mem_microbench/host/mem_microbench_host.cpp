@@ -3,6 +3,9 @@
 // Outputs clean machine-readable CSV rows so run_suite.py can format Markdown summary tables.
 
 #include <acl/acl.h>
+#ifndef HAS_ACLRT_CMO
+#define HAS_ACLRT_CMO 1
+#endif
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -2141,6 +2144,7 @@ void run_step0w1(BenchContext& ctx, int trials) {
             for (int r = 0; r < 1 + trials; ++r) {
                 ctx.flush_l2();
                 if (do_cmo) {
+#if HAS_ACLRT_CMO
                     const aclError crc = aclrtCmoAsync(ctx.d_int_b, static_cast<size_t>(sz), ACL_RT_CMO_TYPE_PREFETCH, ctx.stream);
                     if (crc != ACL_SUCCESS) {
                         std::printf("#CMO_ERR,%s,rc=%d\n", name.c_str(), static_cast<int>(crc));
@@ -2148,6 +2152,10 @@ void run_step0w1(BenchContext& ctx, int trials) {
                         return;
                     }
                     CHECK_ACL(aclrtSynchronizeStream(ctx.stream));
+#else
+                    std::printf("#CMO_UNSUPPORTED,%s\n", name.c_str());
+                    return;
+#endif
                 }
                 CHECK_ACL(aclrtMemcpy(ctx.d_ctrl, sizeof(BenchSyncCtrl), &zero_ctrl, sizeof(BenchSyncCtrl), ACL_MEMCPY_HOST_TO_DEVICE));
                 CHECK_ACL(aclrtMemset(ctx.d_aiv_out, kMaxAIVCores * sizeof(WorkerOutSlot), 0, kMaxAIVCores * sizeof(WorkerOutSlot)));
@@ -2451,7 +2459,11 @@ void run_step0audit(BenchContext& ctx) {
         for (int i = 0; i < 6; ++i) {
             ctx.flush_l2();
             auto t0 = clk::now();
+#if HAS_ACLRT_CMO
             const aclError rc = aclrtCmoAsync(ctx.d_int_b, sz, ACL_RT_CMO_TYPE_PREFETCH, ctx.stream);
+#else
+            const aclError rc = static_cast<aclError>(-1);
+#endif
             CHECK_ACL(aclrtSynchronizeStream(ctx.stream));
             auto t1 = clk::now();
             if (rc != ACL_SUCCESS) {
@@ -2741,8 +2753,13 @@ void run_step0rev(BenchContext& ctx, int trials) {
             for (int r = 0; r < 1 + trials; ++r) {
                 ctx.flush_l2();
                 if (do_cmo) {
+#if HAS_ACLRT_CMO
                     CHECK_ACL(aclrtCmoAsync(ctx.d_int_b, static_cast<size_t>(sz), ACL_RT_CMO_TYPE_PREFETCH, ctx.stream));
                     CHECK_ACL(aclrtSynchronizeStream(ctx.stream));
+#else
+                    std::printf("#REV_CMO_UNSUPPORTED,%s\n", name);
+                    return;
+#endif
                 }
                 CHECK_ACL(aclrtMemcpy(ctx.d_ctrl, sizeof(BenchSyncCtrl), &zero_ctrl, sizeof(BenchSyncCtrl), ACL_MEMCPY_HOST_TO_DEVICE));
                 CHECK_ACL(aclrtMemset(ctx.d_aiv_out, kMaxAIVCores * sizeof(WorkerOutSlot), 0, kMaxAIVCores * sizeof(WorkerOutSlot)));
@@ -2836,12 +2853,16 @@ void run_step0rev(BenchContext& ctx, int trials) {
                 } else if (mode == 1) {
                     // Serial CMO: [55us spin] -> [CMO 96M] -> [96M KEEP read]
                     CHECK_ACL(aclrtLaunchKernelWithHostArgs(ctx.fn_bench, kMaxAICores, ctx.stream, nullptr, &k_spin, sizeof(k_spin), nullptr, 0));
+#if HAS_ACLRT_CMO
                     CHECK_ACL(aclrtCmoAsync(ctx.d_int_b, 96ull * 1024ull * 1024ull, ACL_RT_CMO_TYPE_PREFETCH, ctx.stream));
+#endif
                     CHECK_ACL(aclrtLaunchKernelWithHostArgs(ctx.fn_bench, kMaxAICores, ctx.stream, nullptr, &k_read, sizeof(k_read), nullptr, 0));
                 } else {
                     // Overlapped CMO: [55us spin on stream] || [CMO 96M on stream_cmo] -> event wait -> [96M KEEP read]
                     CHECK_ACL(aclrtLaunchKernelWithHostArgs(ctx.fn_bench, kMaxAICores, ctx.stream, nullptr, &k_spin, sizeof(k_spin), nullptr, 0));
+#if HAS_ACLRT_CMO
                     CHECK_ACL(aclrtCmoAsync(ctx.d_int_b, 96ull * 1024ull * 1024ull, ACL_RT_CMO_TYPE_PREFETCH, stream_cmo));
+#endif
                     CHECK_ACL(aclrtRecordEvent(ev_cmo_done, stream_cmo));
                     CHECK_ACL(aclrtStreamWaitEvent(ctx.stream, ev_cmo_done));
                     CHECK_ACL(aclrtLaunchKernelWithHostArgs(ctx.fn_bench, kMaxAICores, ctx.stream, nullptr, &k_read, sizeof(k_read), nullptr, 0));
