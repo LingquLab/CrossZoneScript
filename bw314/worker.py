@@ -1,6 +1,6 @@
 # 在 ModelArts 作业入口的空闲卡上核验已发布的 TileXR 限流接口。
 import subprocess as sp, pathlib, re, sys, tempfile, os
-sha = '39e6b68d81942348cefb0c8de2e7264042b29aac'
+sha = 'b85ddd571e8438880a6e5a5b11b25348756f83a8'
 def fail(s):
     print(s, file=sys.stderr)
     raise SystemExit(1)
@@ -40,7 +40,7 @@ done
 test -n "$dev" || exit 33
 echo "SELECTED=$dev"
 export ASCEND_CACHE_PATH="$dir/cache" ASCEND_PROCESS_LOG_PATH="$dir/logs"
-if timeout 150 bash tests/comm/bw_limiter/run.sh "$dev" 51 128 >trial.log 2>&1; then
+if timeout 150 bash tests/comm/bw_limiter/run.sh "$dev" 51 128 --sweep >trial.log 2>&1; then
  grep -E '^(BYPASS|GRANULARITY_ONLY|HYBRID_PACED|FIXED_NOP|mode),' trial.log
 else
  grep -E 'error:|失败|错误码|校验|undefined reference|not found' trial.log | head -8 | cut -c1-180
@@ -50,8 +50,8 @@ fi
 r=sp.run(ssh+['bash -c '+__import__('shlex').quote(remote)],input=data,capture_output=True,timeout=230)
 out=r.stdout.decode(errors='replace')
 lines=[s.strip() for s in out.splitlines() if re.fullmatch(r'(?:BYPASS|GRANULARITY_ONLY|HYBRID_PACED|FIXED_NOP),[0-9]+,[0-9]+,(?:READ|WRITE),[+0-9.,-]+',s.strip())]
-if r.returncode or len(lines)!=12:
+if r.returncode or len(lines)!=54:
     errors=[re.sub(r'[^ ]*/','',s)[:180] for s in out.splitlines() if re.search('error:|失败|错误码|校验|undefined reference|not found',s)]
     fail('run rc='+str(r.returncode)+' results='+str(len(lines))+' '+' '.join(errors[:5]))
-print(sha, re.search('SELECTED=[0-7]',out).group(), '51x128 28 strided and 6 contiguous checks passed')
+print(sha, re.search('SELECTED=[0-7]',out).group(), '51x128 112 strided and 27 contiguous checks passed')
 print('\n'.join(lines))
