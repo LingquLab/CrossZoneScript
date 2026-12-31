@@ -272,6 +272,7 @@ old_cases = """        cases = {
             {"1D-W0-D2+AS (D2, W14, FastE0)", 3u, 24u, k1DBest | kW0 | kD2 | kAS,14.0, 0.0, 0u},
         };"""
 new_cases = """        cases = {
+            {"1D-D2-FastE0",        3u, 24u, k1DBest | kD2,           14.0, 0.0, 0u},
             {"1D-W0-D2-FastE0",     3u, 24u, k1DBest | kW0 | kD2,     14.0, 0.0, 0u},
             {"1D-W0-D2-PacedW16",   3u, 24u, k1DNoFastE0 | kW0 | kD2, 16.0, 0.0, 0u},
         };"""
@@ -282,8 +283,9 @@ h = h.replace("run_golden_wraparound_test(fn, stream);", "/* skipped in trace pa
 
 old_after = """            std::printf("  %-30s | %6.2f | %6.2f | %6.2f | %5.1f | %5.1f | %5.1f%% | %5.1f | %5.1f | %4.1f/%4.1f/%4.1f\\n","""
 new_after = """            char tpath[128];
-            std::snprintf(tpath, sizeof(tpath), "/tmp/tilexr/cbh_d2_probe/gsw_ideal_%s_trace.json",
-                          (cs.flags & kFlagFastW1E0) ? "1d_w0_d2_faste0" : "1d_w0_d2_pacedw16");
+            const char* tag = ((cs.flags & kFlagWave0Self) == 0u) ? "1d_d2_faste0"
+                            : ((cs.flags & kFlagFastW1E0) ? "1d_w0_d2_faste0" : "1d_w0_d2_pacedw16");
+            std::snprintf(tpath, sizeof(tpath), "/tmp/tilexr/cbh_d2_probe/gsw_ideal_%s_trace.json", tag);
             dump_chrome_trace(tpath, h_telem, cs.name);
             std::printf("  DUMPED %s (last_2pt=%.2f us, events_aic0=%u, events_disp0=%u)\\n",
                         tpath, v_2pt.back(), h_telem.trace_cnt[0], h_telem.trace_cnt[63]);
