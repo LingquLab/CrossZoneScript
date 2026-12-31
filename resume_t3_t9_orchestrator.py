@@ -592,18 +592,8 @@ def main():
     hostfile = RUN_DIR / "hostfile_64p"
     hostfile.write_text("\n".join(f"{ip} slots=8" for _, ip in workers) + "\n", encoding="utf-8")
 
-    # Quick MPI smoke test across all 8 Pod IPs
-    mpi_chk = subprocess.run([
-        "mpirun", "--allow-run-as-root", "--hostfile", str(hostfile), "-np", "8",
-        "--map-by", "ppr:1:node", "--rank-by", "slot", "--bind-to", "none",
-        "-mca", "plm_rsh_args", "-p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null",
-        "-mca", "oob_tcp_if_include", "eth0", "-mca", "btl_tcp_if_include", "eth0",
-        "hostname",
-    ], capture_output=True, text=True, timeout=30)
-    if mpi_chk.returncode != 0:
-        log(f"ERROR: MPI smoke check failed rc={mpi_chk.returncode} err={mpi_chk.stderr[-400:]}")
-        sys.exit(1)
-    log(f"MPI 8-node smoke check PASS ({len(mpi_chk.stdout.splitlines())} hosts). w0_ip={w0_ip}")
+    # T3-only mode runs exclusively on worker-0 (8 ranks), no multi-node MPI required.
+    log(f"T3-only mode on worker-0 (ip={w0_ip}), skipping 8-node MPI smoke check.")
 
     routes_file = RUN_DIR / "routes_ep64.u8"
     if not routes_file.is_file():
@@ -634,9 +624,9 @@ def main():
                 done_ids.add(o["case_id"])
 
     full_plan = build_plan()
-    plan = [c for c in full_plan if c["case_id"] not in done_ids]
+    plan = [c for c in full_plan if c["suite"] == "T3" and c["case_id"] not in done_ids]
     (RUN_DIR / "plan.json").write_text(json.dumps(plan, indent=2), encoding="utf-8")
-    log(f"Loaded {len(done_ids)} prior done T3/run cases. Remaining queue: {len(plan)} cases.")
+    log(f"Loaded {len(done_ids)} prior done T3/run cases. Remaining T3-only queue: {len(plan)} cases.")
 
     idx = 0
     batch_count = 0
