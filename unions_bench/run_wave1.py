@@ -71,11 +71,12 @@ BIN = f"{NFS_INSTALL}/bin/tilexr_unions_bench"
 sys.path.insert(0, f"{NFS_REPO}/tools/unions_bench/scripts")
 import gen_traffic_plans as g
 
+import socket
 hosts = [h.strip() for h in os.environ.get("VC_WORKER_HOSTS", "").split(",") if h.strip()]
 assert len(hosts) == 16, f"expected 16 workers, got {len(hosts)}"
-w0, w1, w8 = hosts[0], hosts[1], hosts[8]
+w0, w1, w8 = [socket.gethostbyname(hosts[i]) for i in (0, 1, 8)]
 host_spec = f"{w0}:8,{w1}:8,{w8}:8"
-local_ip = subprocess.check_output(["bash", "-c", "hostname -I | awk '{print $1}'"], text=True).strip()
+local_ip = w0
 
 # Refresh NFS directory cache on w1, w8
 for h in (w1, w8):
@@ -247,6 +248,7 @@ for idx, (pb, info, do_verify) in enumerate(cases):
 
     cmd = [
         "/usr/local/openmpi/bin/mpirun", "--allow-run-as-root",
+        "--mca", "routed", "direct",
         "--mca", "plm_rsh_args", "-p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null",
         "--map-by", "ppr:8:node",
         "-H", host_spec, "-np", "24",
@@ -310,8 +312,6 @@ print("WAVE1_SUMMARY=" + json.dumps(summary, ensure_ascii=False))
         f"export ASCEND_HOME_PATH=/usr/local/Ascend/cann-9.2.2; "
         f"export TILEXR_SOC_NAME=Ascend950; "
         f"cd {NFS_REPO}; source scripts/common_env.sh; "
-        f"cmake --build {TMP_ROOT}/build_bench -j32 > {TMP_ROOT}/rebuild_w1.log 2>&1; "
-        f"cmake --install {TMP_ROOT}/build_bench >> {TMP_ROOT}/rebuild_w1.log 2>&1; "
         f"python3 {TMP_ROOT}/run_wave1.py'"
     ]
     rc, so, se = run(exec_cmd, timeout=540)
