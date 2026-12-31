@@ -2308,6 +2308,66 @@ void run_step0w1(BenchContext& ctx, int trials) {
     }
 }
 
+void run_step0pmu(BenchContext& ctx) {
+    // 1-trial, 0-warmup surgical cases for msprof --aic-metrics=L2Cache / Memory PMU attribution:
+    //   Group A: Cold write 32-AIV Contig (32M & 192M) + 16-AIV D0 (96M): L2First vs L2Last vs NotAlloc!
+    //   Group B: 64 MiB DDie0 L2 capacity: AIV 1D vs AIV ColStrip R vs AIV ColStrip W vs AIC Fixpipe W!
+    //   Group C: Hidden WBH (9) vs NORM_LV (1) on 32M DDie0->DDie1!
+    int idx = 0;
+    auto run_one = [&](const char* name, BenchArgs a, bool is_aic) {
+        std::printf("#PMU_CASE,%d,%s\n", idx++, name);
+        std::fflush(stdout);
+        const auto ts = ctx.run_trials(a, 0, 1, is_aic);
+        print_csv_row("Step0pmu", name, a.dut_cores, name, a.cold_l2, ProbeKind::kNone, 0u, ts, 0.0);
+    };
+
+    // Group A: Cold write L2First vs L2Last vs NotAlloc
+    struct CW { const char* name; uint32_t nc; uint32_t mib; StoreMode sm; };
+    const CW cws[] = {
+        {"cw32_32M_L2First",  32u,  32u, StoreMode::kNormalFirstVictim},
+        {"cw32_32M_L2Last",   32u,  32u, StoreMode::kNormalLastVictim},
+        {"cw32_32M_NotAlloc", 32u,  32u, StoreMode::kNotAllocClean},
+        {"cw32_192M_L2First", 32u, 192u, StoreMode::kNormalFirstVictim},
+        {"cw32_192M_L2Last",  32u, 192u, StoreMode::kNormalLastVictim},
+        {"cw16_96M_L2First",  16u,  96u, StoreMode::kNormalFirstVictim},
+        {"cw16_96M_L2Last",   16u,  96u, StoreMode::kNormalLastVictim},
+    };
+    for (const auto& c : cws) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0b_L2CapSweep);
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.dut_cores = c.nc;
+        a.sub_mode = 1u;
+        a.same_addr = 1u;
+        a.store_mode = static_cast<uint32_t>(c.sm);
+        a.sweep_bytes = static_cast<uint64_t>(c.mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        run_one(c.name, a, false);
+    }
+
+    // Group B: 64 MiB DDie0 AIV 1D vs ColStrip R vs ColStrip W vs AIC Fixpipe
+    struct FC { const char* name; uint32_t prod; uint32_t cons; uint32_t mib; };
+    const FC fcs[] = {
+        {"f_aiv1d_64M",      0u, 0u, 64u},
+        {"f_colR_48M",       2u, 0u, 48u},
+        {"f_colR_64M",       2u, 0u, 64u},
+        {"f_colW_48M",       3u, 0u, 48u},
+        {"f_colW_64M",       3u, 0u, 64u},
+        {"f_fixW_64M",       8u, 0u, 64u},
+    };
+    for (const auto& f : fcs) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.sub_mode = 21u;
+        a.dut_cores = 16u;
+        a.delay_us = (f.prod & 0xFu) | ((f.cons & 0xFu) << 4u);
+        a.store_mode = static_cast<uint32_t>(StoreMode::kNormalLastVictim);
+        a.l2_read_mode = 0u;
+        a.sweep_bytes = static_cast<uint64_t>(f.mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        run_one(f.name, a, false);
+    }
+}
+
 void run_step1(BenchContext& ctx, int trials) {
     const uint32_t n_list[] = {1u, 2u, 4u, 8u, 12u, 16u, 22u, 32u};
     const uint32_t same_list[] = {1u, 0u};
@@ -3008,6 +3068,7 @@ int main(int argc, char** argv) {
     if (step == "0f")                  run_step0f(ctx, trials);
     if (step == "0e")                  run_step0e(ctx, trials);
     if (step == "0w1")                 run_step0w1(ctx, trials);
+    if (step == "0pmu")                run_step0pmu(ctx);
     if (step == "all" || step == "1")  run_step1(ctx, trials);
     if (step == "all" || step == "2")  run_step2(ctx, trials);
     if (step == "all" || step == "3")  run_step3(ctx, trials);
