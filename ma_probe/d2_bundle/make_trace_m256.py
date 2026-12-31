@@ -260,14 +260,14 @@ assert "static void run_shape_ablation" in h
 h = h.replace("static void run_shape_ablation", dump_fn + "\nstatic void run_shape_ablation", 1)
 
 old_cold = "    for (bool cold_l2 : {true, false}) {"
-new_cold = "    cases = {{\"1D-W0-D3PG M256xN256 W=24\", 3u, a_str, k1DBest | kW0 | kD3 | kFP | kPG, 24.0, 0.0, 0u}};\n    for (bool cold_l2 : {true}) {"
+new_cold = "    cases = {{\"1D-W0-D3TD2 M256xN256 W=24\", 3u, a_str, k1DBest | kW0 | kD3 | kFP | kPG | kTD2, 24.0, 0.0, 0u}};\n    for (bool cold_l2 : {true}) {"
 assert old_cold in h
 h = h.replace(old_cold, new_cold, 1)
 h = h.replace("constexpr int kIters = 30;", "constexpr int kIters = 10;", 1)
 h = h.replace("run_golden_wraparound_test(fn, stream);", "/* skipped in trace pass */", 1)
 h = h.replace("run_shape_ablation(fn, stream, /*F=*/0u);", "/* skipped F=0 in trace pass */", 1)
 
-old_after = """            std::printf("  %-30s | %6.2f | %6.2f | %6.2f | %5.1f | %5.1f | %5.1f%% | %5.1f | %5.1f | %4.1f/%4.1f/%4.1f\\n","""
+old_after = """            std::printf("  %-30s | %6.2f | %6.2f | %6.2f | %6.2f | %5.1f | %5.1f | %5.1f%% | %5.1f | %5.1f | %4.1f/%4.1f/%4.1f\\n","""
 new_after = """            dump_chrome_trace("/tmp/tilexr/cbh_m256_trace/gsw_ideal_m256n256_1d_w0_d3pg_w24_trace.json", h_telem, cs.name);
             std::printf("  DUMPED trace (last_2pt=%.2f us, events_aic0=%u, events_disp0=%u)\\n",
                         v_2pt.back(), h_telem.trace_cnt[0], h_telem.trace_cnt[63]);

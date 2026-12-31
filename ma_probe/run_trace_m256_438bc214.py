@@ -13,7 +13,7 @@ import modelarts_workers as mw  # noqa: E402
 JOB = HERE / "ma_job_438bc214.txt"
 TAR_GZ = HERE / "d2_bundle" / "gsw_ideal.tar.gz"
 TRACE_PY = HERE / "d2_bundle" / "make_trace_m256.py"
-DST_DIR = Path(r"D:\ChenBohao\10-MegaMoe\01-Result\20261231_1700_gsw_ideal_L6_f1_m256n256_pipeswiglu_profile")
+DST_DIR = Path(r"D:\ChenBohao\10-MegaMoe\01-Result\20261231_1742_gsw_ideal_L6_f1_m256n256_1d_w0_d3td2_profile")
 
 
 def analyze_trace(path: Path):
@@ -114,11 +114,11 @@ elif [ -f /usr/local/Ascend/cann-9.2.2/set_env.sh ]; then
 fi
 
 cd "$WORK/gsw_ideal"
-echo "=== 1. CLEAN BUILD + GOLDEN + 30-ITER COLD/HOT BENCH (M256xN256 pipelined SwiGLU) ==="
+echo "=== 1. CLEAN BUILD + GOLDEN + 30-ITER BENCH (M256xN256 with ACLAvg + D3TD2) ==="
 bash ./build.sh ./build_clean 256 256 >/dev/null
 ./build_clean/gsw_ideal_host ./build_clean/gsw_ideal.o "$IDLE_NPU"
 
-echo "=== 2. TRACE BUILD + CAPTURE ==="
+echo "=== 2. TRACE BUILD + CAPTURE (1D-W0-D3TD2 W=24) ==="
 python3 "$WORK/make_trace_m256.py"
 bash ./build.sh ./build_trace 256 256 >/dev/null
 ./build_trace/gsw_ideal_host ./build_trace/gsw_ideal.o "$IDLE_NPU"
@@ -164,7 +164,7 @@ print("__MA_JSON__" + json.dumps({
     b64 = res.get("tr_gz_b64", "")
     if b64:
         raw = gzip.decompress(base64.b64decode(b64))
-        dst = DST_DIR / "chrome_trace_m256n256_1d_w0_d3pg_w24.json"
+        dst = DST_DIR / "chrome_trace_m256n256_1d_w0_d3td2_w24.json"
         dst.write_bytes(raw)
         saved.append({"file": str(dst), "bytes": len(raw)})
         summary = analyze_trace(dst)
