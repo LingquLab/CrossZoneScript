@@ -35,12 +35,18 @@ def _find_segs(sroot: Path):
         for sd in ident.iterdir() if sd.is_dir() and (sd / "segment.json").is_file()
     )
 
-def _extract_clock_rank0(tar_path: Path) -> bytes:
-    with tarfile.open(tar_path, "r:") as tf:
-        for m in tf.getmembers():
-            if m.isfile() and m.name.endswith("rank0/clock.json"):
-                return tf.extractfile(m).read()
-    raise FileNotFoundError("rank0/clock.json missing")
+def _extract_clock_rank0(seg_dir: Path) -> bytes:
+    for tar_path in sorted(seg_dir.glob("b*/host_*.tar")):
+        with tarfile.open(tar_path, "r:") as tf:
+            for m in tf.getmembers():
+                if m.isfile() and m.name.endswith("rank0/clock.json"):
+                    return tf.extractfile(m).read()
+    # Fallback: first clock.json in b00/host_00000.tar
+    with tarfile.open(seg_dir / "b00/host_00000.tar", "r:") as tf:
+        clks = sorted((m for m in tf.getmembers() if m.isfile() and m.name.endswith("clock.json")), key=lambda x: x.name)
+        if clks:
+            return tf.extractfile(clks[0]).read()
+    raise FileNotFoundError("clock.json missing")
 
 def _cli(cli_bin: str, args: list[str], timeout: int = 90) -> bytes:
     env = dict(os.environ)
@@ -61,7 +67,7 @@ def main():
 
     payloads = {
         "F1_healthy_64p_v0214_bucket64/segment.json": (sd2 / "segment.json").read_bytes(),
-        "F1_healthy_64p_v0214_bucket64/clock_rank0.json": _extract_clock_rank0(sd2 / "b00/host_00000.tar"),
+        "F1_healthy_64p_v0214_bucket64/clock_rank0.json": _extract_clock_rank0(sd2),
         "F1_healthy_64p_v0214_bucket64/b00_host_00000.node_summary.json": (sd2 / "b00/host_00000.node_summary.json").read_bytes(),
         "F1_healthy_64p_v0214_bucket64/b00_host_00000.link_summary.json": (sd2 / "b00/host_00000.link_summary.json").read_bytes(),
         "F1_healthy_64p_v0214_bucket64/summarize_segment_seg2.json": _cli(cli_bin, ["summarize-segment", str(sd2)]),
